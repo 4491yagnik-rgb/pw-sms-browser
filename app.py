@@ -10,8 +10,10 @@ page = None
 screen_pages = ["Send '#PW start' to open Physics Wallah."]
 current_page_idx = 0
 
+
 def sms_reply(text):
     return Response(text, status=200, mimetype="text/plain; charset=utf-8")
+
 
 def reset_browser():
     global pw_instance, browser, page
@@ -25,6 +27,7 @@ def reset_browser():
     pw_instance = None
     browser = None
     page = None
+
 
 def init_browser():
     global pw_instance, browser, page
@@ -62,6 +65,7 @@ def init_browser():
     )
     page = context.new_page()
 
+
 def sanitize_for_lava(text):
     replacements = {
         "Ω": "ohm",
@@ -97,6 +101,7 @@ def sanitize_for_lava(text):
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
 
+
 def build_pages(full_text, chunk_size=260):
     global screen_pages, current_page_idx
     clean = sanitize_for_lava(full_text)
@@ -125,6 +130,55 @@ def build_pages(full_text, chunk_size=260):
     current_page_idx = 0
     return screen_pages[0]
 
+
+def trigger_pw_login():
+    global page
+    # 1. Dismiss any blocking modal/popup if present
+    for close_sel in ["[aria-label='Close']", "button:has-text('Close')", "button:has-text('Skip')"]:
+        try:
+            btn = page.locator(close_sel).first
+            if btn.count() > 0 and btn.is_visible():
+                btn.click(timeout=1500, force=True)
+        except Exception:
+            pass
+
+    # 2. On pw.live mobile (360x640), 'Get Started' is visible on the hero section,
+    # while 'Login/Register' is inside the header/hamburger drawer.
+    direct_selectors = [
+        "button:has-text('Login/Register')",
+        "a:has-text('Login/Register')",
+        "button:has-text('Get Started')",
+        "a:has-text('Get Started')",
+        "button:has-text('Login')",
+        "a:has-text('Login')",
+    ]
+    for sel in direct_selectors:
+        try:
+            loc = page.locator(sel).first
+            if loc.count() > 0 and loc.is_visible():
+                loc.click(timeout=5000, force=True)
+                page.wait_for_timeout(2000)
+                return True
+        except Exception:
+            continue
+
+    # 3. Fallback: open mobile hamburger menu and click Login/Register
+    try:
+        menu_btn = page.locator("header button, nav button").first
+        if menu_btn.count() > 0 and menu_btn.is_visible():
+            menu_btn.click(timeout=3000, force=True)
+            page.wait_for_timeout(1000)
+            login_drawer = page.locator("text=/Login\\/Register|Login/i").first
+            if login_drawer.count() > 0:
+                login_drawer.click(timeout=4000, force=True)
+                page.wait_for_timeout(2000)
+                return True
+    except Exception:
+        pass
+
+    return False
+
+
 def read_live_screen():
     global page
     page.wait_for_timeout(1500)
@@ -145,7 +199,7 @@ def read_live_screen():
         document.querySelectorAll('input:not([type="hidden"]), textarea').forEach(el => {
             if (isVisible(el)) {
                 const ph = el.placeholder || el.name || 'text';
-                controls.push(`[INPUT: ${ph}]\n-> #PW type <text>`);
+                controls.push(`[INPUT: ${ph}]\\n-> #PW type <text>`);
             }
         });
 
@@ -182,9 +236,11 @@ def read_live_screen():
     )
     return build_pages(extracted)
 
+
 @app.route("/", methods=["GET"])
 def health():
     return sms_reply("PW SMS Server is running!")
+
 
 @app.route("/sms", methods=["POST", "GET"])
 def handle_sms():
@@ -196,7 +252,12 @@ def handle_sms():
         or ""
     ).strip()
 
-    cmd = re.sub(r"^#pw\s*", "", raw_msg, flags=re.IGNORECASE).strip()
+    # Handle both plain SMS ("#PW start") and RCS notification text ("Priti Jio: #PW start")
+    match = re.search(r"#pw\b(.*)$", raw_msg, flags=re.IGNORECASE | re.DOTALL)
+    if match:
+        cmd = match.group(1).strip().splitlines()[0].strip() if match.group(1).strip() else ""
+    else:
+        cmd = re.sub(r"^#pw\s*", "", raw_msg, flags=re.IGNORECASE).strip()
 
     try:
         low = cmd.lower()
@@ -222,10 +283,8 @@ def handle_sms():
 
         if low in ("", "start", "home"):
             page.goto("https://pw.live", wait_until="domcontentloaded", timeout=30000)
-            page.wait_for_timeout(1500)
-            login_btn = page.locator("button:has-text('Login'), a:has-text('Login')").first
-            if login_btn.count() > 0 and login_btn.is_visible():
-                login_btn.click()
+            page.wait_for_timeout(2000)
+            trigger_pw_login()
             return sms_reply(read_live_screen())
 
         elif low == "back":
@@ -253,7 +312,7 @@ def handle_sms():
             target = page.locator(f'[data-pw-idx="{cmd}"]')
             if target.count() == 0:
                 return sms_reply(f"Option [{cmd}] not found. Send #PW screen")
-            target.first.click(timeout=10000)
+            target.first.click(timeout=10000, force=True)
             return sms_reply(read_live_screen())
 
     except Exception as e:
