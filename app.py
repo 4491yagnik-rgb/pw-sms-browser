@@ -1,5 +1,5 @@
 import re
-from flask import Flask, request
+from flask import Flask, Response, request
 from playwright.sync_api import sync_playwright
 
 app = Flask(__name__)
@@ -10,24 +10,55 @@ page = None
 screen_pages = ["Send '#PW start' to open Physics Wallah."]
 current_page_idx = 0
 
+def sms_reply(text):
+    return Response(text, status=200, mimetype="text/plain; charset=utf-8")
+
+def reset_browser():
+    global pw_instance, browser, page
+    try:
+        if browser:
+            browser.close()
+        if pw_instance:
+            pw_instance.stop()
+    except Exception:
+        pass
+    pw_instance = None
+    browser = None
+    page = None
+
 def init_browser():
     global pw_instance, browser, page
     if page is not None:
-        return
+        try:
+            if not page.is_closed():
+                return
+        except Exception:
+            pass
+    reset_browser()
     pw_instance = sync_playwright().start()
     browser = pw_instance.chromium.launch(
         headless=True,
         args=[
             "--no-sandbox",
+            "--disable-setuid-sandbox",
             "--disable-dev-shm-usage",
             "--disable-gpu",
+            "--no-zygote",
+            "--single-process",
+            "--renderer-process-limit=1",
             "--disable-extensions",
+            "--disable-background-networking",
             "--blink-settings=imagesEnabled=false",
         ],
     )
     context = browser.new_context(
-        viewport={"width": 1280, "height": 800},
-        user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        viewport={"width": 360, "height": 640},
+        user_agent="Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+    )
+    # Block heavy images, fonts, and media to stay well under Render's 512MB RAM limit
+    context.route(
+        "**/*.{png,jpg,jpeg,gif,webp,svg,woff,woff2,ttf,mp4,mp3}",
+        lambda route: route.abort(),
     )
     page = context.new_page()
 
@@ -66,7 +97,7 @@ def sanitize_for_lava(text):
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
 
-def build_pages(full_text, chunk_size=280):
+def build_pages(full_text, chunk_size=260):
     global screen_pages, current_page_idx
     clean = sanitize_for_lava(full_text)
     if not clean:
@@ -87,7 +118,7 @@ def build_pages(full_text, chunk_size=280):
     total = len(chunks)
     if total > 1:
         screen_pages = [
-            f"{chunk}\n(Pg {i+1}/{total}: #PW next)" for i, chunk in enumerate(chunks)
+            f"{chunk}\n\n(Pg {i+1}/{total}: #PW next)" for i, chunk in enumerate(chunks)
         ]
     else:
         screen_pages = chunks
@@ -111,15 +142,13 @@ def read_live_screen():
             return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
         };
 
-        // 1. Put input boxes FIRST so Login/OTP boxes always appear on Page 1
         document.querySelectorAll('input:not([type="hidden"]), textarea').forEach(el => {
             if (isVisible(el)) {
                 const ph = el.placeholder || el.name || 'text';
-                controls.push(`[INPUT: ${ph}] -> #PW type <text>`);
+                controls.push(`[INPUT: ${ph}]\n-> #PW type <text>`);
             }
         });
 
-        // 2. Number visible buttons, links, and quiz options
         const clickables = document.querySelectorAll('button, a, [role="button"], [role="radio"], label');
         const seenLabels = new Set();
 
@@ -135,23 +164,27 @@ def read_live_screen():
             idx++;
         });
 
-        // 3. Extract readable text (questions/headings) below controls
         let bodyLines = (document.body.innerText || '')
             .split('\\n')
             .map(l => l.trim())
             .filter(l => l.length > 2 && !seenLabels.has(l));
 
-        let menuText = controls.slice(0, 25).join('\\n');
-        let mainText = bodyLines.slice(0, 12).join('\\n');
+        let menuText = controls.slice(0, 20).join('\\n');
+        let mainText = bodyLines.slice(0, 10).join('\\n');
 
-        return menuText + (mainText ? '\\n---\\n' + mainText : '') + '\\nReply #PW <num>';
+        let parts = [];
+        if (menuText) parts.push(menuText);
+        if (mainText) parts.push(mainText);
+        parts.push('Reply #PW <num>');
+
+        return parts.join('\\n\\n');
     }"""
     )
     return build_pages(extracted)
 
 @app.route("/", methods=["GET"])
 def health():
-    return "PW SMS Server is running!", 200
+    return sms_reply("PW SMS Server is running!")
 
 @app.route("/sms", methods=["POST", "GET"])
 def handle_sms():
@@ -166,62 +199,63 @@ def handle_sms():
     cmd = re.sub(r"^#pw\s*", "", raw_msg, flags=re.IGNORECASE).strip()
 
     try:
-        init_browser()
         low = cmd.lower()
 
-        if low in ("", "start", "home"):
-            page.goto("https://pw.live", wait_until="domcontentloaded", timeout=30000)
-            page.wait_for_timeout(1500)
-            # Automatically open Login popup/page if not logged in yet
-            login_btn = page.locator("button:has-text('Login'), a:has-text('Login')").first
-            if login_btn.count() > 0 and login_btn.is_visible():
-                login_btn.click()
-            return read_live_screen(), 200
-
-        elif low == "next":
+        if low == "next":
             if current_page_idx + 1 < len(screen_pages):
                 current_page_idx += 1
             else:
                 current_page_idx = 0
-            return screen_pages[current_page_idx], 200
+            return sms_reply(screen_pages[current_page_idx])
 
-        elif low == "back":
-            page.go_back(wait_until="domcontentloaded", timeout=20000)
-            return read_live_screen(), 200
-
-        elif low == "screen":
-            return read_live_screen(), 200
-
-        elif low.startswith("type "):
-            text_to_type = cmd[5:].strip()
-            inputs = page.locator('input:not([type="hidden"]):visible, textarea:visible')
-            count = inputs.count()
-            if count == 0:
-                return "No input box on this screen. Send #PW screen", 200
-            if count >= 4 and len(text_to_type) == count:
-                for i in range(count):
-                    inputs.nth(i).fill(text_to_type[i])
-            else:
-                inputs.first.fill(text_to_type)
-            page.keyboard.press("Enter")
-            return read_live_screen(), 200
-
-        elif cmd.isdigit():
-            target = page.locator(f'[data-pw-idx="{cmd}"]')
-            if target.count() == 0:
-                return f"Option [{cmd}] not found. Send #PW screen", 200
-            target.first.click(timeout=10000)
-            return read_live_screen(), 200
-
-        else:
-            return (
+        if low not in ("", "start", "home", "back", "screen") and not low.startswith("type ") and not cmd.isdigit():
+            return sms_reply(
                 "Commands:\n"
                 "#PW start (open PW)\n"
                 "#PW <num> (click item)\n"
                 "#PW type <text> (enter phone/OTP)\n"
                 "#PW next (next page)\n"
                 "#PW back (go back)"
-            ), 200
+            )
+
+        init_browser()
+
+        if low in ("", "start", "home"):
+            page.goto("https://pw.live", wait_until="domcontentloaded", timeout=30000)
+            page.wait_for_timeout(1500)
+            login_btn = page.locator("button:has-text('Login'), a:has-text('Login')").first
+            if login_btn.count() > 0 and login_btn.is_visible():
+                login_btn.click()
+            return sms_reply(read_live_screen())
+
+        elif low == "back":
+            page.go_back(wait_until="domcontentloaded", timeout=20000)
+            return sms_reply(read_live_screen())
+
+        elif low == "screen":
+            return sms_reply(read_live_screen())
+
+        elif low.startswith("type "):
+            text_to_type = cmd[5:].strip()
+            inputs = page.locator('input:not([type="hidden"]):visible, textarea:visible')
+            count = inputs.count()
+            if count == 0:
+                return sms_reply("No input box on this screen. Send #PW screen")
+            if count >= 4 and len(text_to_type) == count:
+                for i in range(count):
+                    inputs.nth(i).fill(text_to_type[i])
+            else:
+                inputs.first.fill(text_to_type)
+            page.keyboard.press("Enter")
+            return sms_reply(read_live_screen())
+
+        elif cmd.isdigit():
+            target = page.locator(f'[data-pw-idx="{cmd}"]')
+            if target.count() == 0:
+                return sms_reply(f"Option [{cmd}] not found. Send #PW screen")
+            target.first.click(timeout=10000)
+            return sms_reply(read_live_screen())
 
     except Exception as e:
-        return f"PW Error: {str(e)[:110]}", 200
+        reset_browser()
+        return sms_reply(f"PW Error (retrying ready): {str(e)[:90]}")
