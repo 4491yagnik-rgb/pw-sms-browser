@@ -10,7 +10,6 @@ page = None
 screen_pages = ["Send '#PW start' to open Physics Wallah."]
 current_page_idx = 0
 
-
 def init_browser():
     global pw_instance, browser, page
     if page is not None:
@@ -31,7 +30,6 @@ def init_browser():
         user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     )
     page = context.new_page()
-
 
 def sanitize_for_lava(text):
     replacements = {
@@ -64,11 +62,9 @@ def sanitize_for_lava(text):
     }
     for bad, good in replacements.items():
         text = text.replace(bad, good)
-    # Strip any remaining non-ASCII characters that turn into boxes on keypad phones
     text = text.encode("ascii", "ignore").decode("ascii")
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
-
 
 def build_pages(full_text, chunk_size=280):
     global screen_pages, current_page_idx
@@ -98,19 +94,16 @@ def build_pages(full_text, chunk_size=280):
     current_page_idx = 0
     return screen_pages[0]
 
-
 def read_live_screen():
     global page
     page.wait_for_timeout(1500)
 
     extracted = page.evaluate(
         """() => {
-        // Clear old tags
         document.querySelectorAll('[data-pw-idx]').forEach(el => el.removeAttribute('data-pw-idx'));
 
         let idx = 1;
         let controls = [];
-        let hasInput = false;
 
         const isVisible = (el) => {
             const rect = el.getBoundingClientRect();
@@ -118,16 +111,15 @@ def read_live_screen():
             return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
         };
 
-        // Find visible text inputs (Phone number, OTP, Search)
+        // 1. Put input boxes FIRST so Login/OTP boxes always appear on Page 1
         document.querySelectorAll('input:not([type="hidden"]), textarea').forEach(el => {
             if (isVisible(el)) {
-                hasInput = true;
                 const ph = el.placeholder || el.name || 'text';
-                controls.push(`[INPUT: ${ph}] -> Reply #PW type <text>`);
+                controls.push(`[INPUT: ${ph}] -> #PW type <text>`);
             }
         });
 
-        // Find visible clickable buttons, links, and quiz options
+        // 2. Number visible buttons, links, and quiz options
         const clickables = document.querySelectorAll('button, a, [role="button"], [role="radio"], label');
         const seenLabels = new Set();
 
@@ -143,25 +135,23 @@ def read_live_screen():
             idx++;
         });
 
-        // Extract main readable text from the page
+        // 3. Extract readable text (questions/headings) below controls
         let bodyLines = (document.body.innerText || '')
             .split('\\n')
             .map(l => l.trim())
-            .filter(l => l.length > 0 && !seenLabels.has(l));
+            .filter(l => l.length > 2 && !seenLabels.has(l));
 
-        let mainText = bodyLines.slice(0, 15).join('\\n');
         let menuText = controls.slice(0, 25).join('\\n');
+        let mainText = bodyLines.slice(0, 12).join('\\n');
 
-        return (mainText ? mainText + '\\n---\\n' : '') + menuText + '\\nReply #PW <num>';
+        return menuText + (mainText ? '\\n---\\n' + mainText : '') + '\\nReply #PW <num>';
     }"""
     )
     return build_pages(extracted)
 
-
 @app.route("/", methods=["GET"])
 def health():
     return "PW SMS Server is running!", 200
-
 
 @app.route("/sms", methods=["POST", "GET"])
 def handle_sms():
@@ -173,7 +163,6 @@ def handle_sms():
         or ""
     ).strip()
 
-    # Remove the #PW prefix (case-insensitive)
     cmd = re.sub(r"^#pw\s*", "", raw_msg, flags=re.IGNORECASE).strip()
 
     try:
@@ -182,6 +171,11 @@ def handle_sms():
 
         if low in ("", "start", "home"):
             page.goto("https://pw.live", wait_until="domcontentloaded", timeout=30000)
+            page.wait_for_timeout(1500)
+            # Automatically open Login popup/page if not logged in yet
+            login_btn = page.locator("button:has-text('Login'), a:has-text('Login')").first
+            if login_btn.count() > 0 and login_btn.is_visible():
+                login_btn.click()
             return read_live_screen(), 200
 
         elif low == "next":
@@ -204,7 +198,6 @@ def handle_sms():
             count = inputs.count()
             if count == 0:
                 return "No input box on this screen. Send #PW screen", 200
-            # If multiple single-digit OTP boxes exist, fill each box one digit at a time
             if count >= 4 and len(text_to_type) == count:
                 for i in range(count):
                     inputs.nth(i).fill(text_to_type[i])
