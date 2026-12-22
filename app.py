@@ -133,48 +133,40 @@ def build_pages(full_text, chunk_size=260):
 
 def trigger_pw_login():
     global page
-    # 1. Dismiss any blocking modal/popup if present
-    for close_sel in ["[aria-label='Close']", "button:has-text('Close')", "button:has-text('Skip')"]:
+    # 1. Dismiss any blocking callback/promo modal if present
+    for close_sel in [
+        "[role='dialog'] [aria-label='Close']",
+        "[role='dialog'] button:has-text('Close')",
+        "[role='dialog'] button:has-text('Skip')",
+    ]:
         try:
             btn = page.locator(close_sel).first
             if btn.count() > 0 and btn.is_visible():
-                btn.click(timeout=1500)
+                btn.evaluate("el => el.click()")
+                page.wait_for_timeout(800)
         except Exception:
             pass
 
-    # 2. Try clicking visible login/get-started buttons and check if an input box opens
-    direct_selectors = [
+    # 2. If a visible mobile/OTP input is already open, we are ready
+    if page.locator('input:not([type="hidden"]):visible').count() > 0:
+        return True
+
+    # 3. Directly trigger Login/Register in the DOM (avoiding Get Started / Callback buttons)
+    for sel in [
         "button:has-text('Login/Register')",
         "a:has-text('Login/Register')",
-        "button:has-text('Get Started')",
-        "a:has-text('Get Started')",
         "button:has-text('Login')",
         "a:has-text('Login')",
-    ]
-    for sel in direct_selectors:
+    ]:
         try:
             loc = page.locator(sel).first
-            if loc.count() > 0 and loc.is_visible():
-                loc.click(timeout=5000)
+            if loc.count() > 0:
+                loc.evaluate("el => el.click()")
                 page.wait_for_timeout(2000)
                 if page.locator('input:not([type="hidden"]):visible').count() > 0:
                     return True
         except Exception:
             continue
-
-    # 3. Fallback: open mobile hamburger menu and click Login/Register
-    try:
-        menu_btn = page.locator("header button, nav button").first
-        if menu_btn.count() > 0 and menu_btn.is_visible():
-            menu_btn.click(timeout=3000)
-            page.wait_for_timeout(1000)
-            login_drawer = page.locator("text=/Login\\/Register|Login/i").first
-            if login_drawer.count() > 0:
-                login_drawer.click(timeout=4000)
-                page.wait_for_timeout(2000)
-                return True
-    except Exception:
-        pass
 
     return False
 
@@ -187,7 +179,7 @@ def read_live_screen():
         """() => {
         document.querySelectorAll('[data-pw-idx]').forEach(el => el.removeAttribute('data-pw-idx'));
 
-        // If a modal/dialog is open, scope controls strictly to that modal
+        // If a modal/dialog is open (and isn't a callback popup), scope controls to it
         const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"]'))
             .filter(d => d.offsetWidth > 0 && d.offsetHeight > 0);
         const root = dialogs.length > 0 ? dialogs[dialogs.length - 1] : document;
@@ -195,12 +187,13 @@ def read_live_screen():
         let idx = 1;
         let controls = [];
 
+        const isNoise = (txt) => /call\s*back|counsellor|7406346660|whatsapp|download app/i.test(txt);
+
         const isActuallyClickable = (el) => {
             const rect = el.getBoundingClientRect();
             const style = window.getComputedStyle(el);
             if (rect.width <= 0 || rect.height <= 0) return false;
             if (style.visibility === 'hidden' || style.display === 'none' || style.opacity === '0') return false;
-            // Ignore elements hidden off-screen in closed mobile drawers
             if (rect.right <= 0 || rect.left >= window.innerWidth) return false;
             return true;
         };
@@ -208,6 +201,7 @@ def read_live_screen():
         root.querySelectorAll('input:not([type="hidden"]), textarea').forEach(el => {
             if (isActuallyClickable(el)) {
                 const ph = el.placeholder || el.name || 'text';
+                if (isNoise(ph)) return;
                 el.setAttribute('data-pw-idx', String(idx));
                 controls.push(`[${idx}] INPUT(${ph}) -> #PW type ${idx} <val>`);
                 idx++;
@@ -221,6 +215,7 @@ def read_live_screen():
             if (!isActuallyClickable(el)) return;
             let label = (el.innerText || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
             if (!label || label.length < 1 || label.length > 80) return;
+            if (isNoise(label)) return;
             if (seenLabels.has(label)) return;
             seenLabels.add(label);
 
@@ -232,7 +227,7 @@ def read_live_screen():
         let bodyLines = (root.innerText || '')
             .split('\\n')
             .map(l => l.trim())
-            .filter(l => l.length > 2 && !seenLabels.has(l));
+            .filter(l => l.length > 2 && !seenLabels.has(l) && !isNoise(l));
 
         let menuText = controls.slice(0, 15).join('\\n');
         let mainText = bodyLines.slice(0, 8).join('\\n');
@@ -263,7 +258,7 @@ def handle_sms():
         or ""
     ).strip()
 
-    # Handle both plain SMS ("#PW start") and RCS notification text ("Priti Jio: #PW start")
+    # Handle both plain SMS ("#PW start") and RCS notification text ("Sender: #PW start")
     match = re.search(r"#pw\b(.*)$", raw_msg, flags=re.IGNORECASE | re.DOTALL)
     if match:
         cmd = match.group(1).strip().splitlines()[0].strip() if match.group(1).strip() else ""
@@ -291,16 +286,15 @@ def handle_sms():
             )
 
         init_browser()
-        
+
         if low in ("", "start", "home"):
-            page.goto("https://pw.live/study", wait_until="networkidle", timeout=45000)
+            page.goto("https://pw.live", wait_until="domcontentloaded", timeout=45000)
             try:
-                page.wait_for_selector("input, button", timeout=10000)
+                page.wait_for_selector("input, button, a", timeout=12000)
             except Exception:
                 pass
+            trigger_pw_login()
             return sms_reply(read_live_screen())
-
-
 
         elif low == "back":
             page.go_back(wait_until="domcontentloaded", timeout=20000)
@@ -328,6 +322,7 @@ def handle_sms():
                 else:
                     inputs.first.fill(raw_type)
             page.keyboard.press("Enter")
+            page.wait_for_timeout(2000)
             return sms_reply(read_live_screen())
 
         elif cmd.isdigit():
@@ -338,7 +333,6 @@ def handle_sms():
                 target.scroll_into_view_if_needed(timeout=3000)
                 target.click(timeout=5000)
             except Exception:
-                # Fallback: trigger native DOM click if an overlay intercepts pointer events
                 target.evaluate("el => el.click()")
             page.wait_for_timeout(2000)
             return sms_reply(read_live_screen())
