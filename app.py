@@ -58,7 +58,6 @@ def init_browser():
         viewport={"width": 360, "height": 640},
         user_agent="Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
     )
-    # Block heavy images, fonts, and media to stay well under Render's 512MB RAM limit
     context.route(
         "**/*.{png,jpg,jpeg,gif,webp,svg,woff,woff2,ttf,mp4,mp3}",
         lambda route: route.abort(),
@@ -106,7 +105,7 @@ def build_pages(full_text, chunk_size=260):
     global screen_pages, current_page_idx
     clean = sanitize_for_lava(full_text)
     if not clean:
-        clean = "[Blank screen - try #PW screen]"
+        clean = "[Loading... send #PW screen]"
 
     chunks = []
     while len(clean) > chunk_size:
@@ -131,27 +130,30 @@ def build_pages(full_text, chunk_size=260):
     return screen_pages[0]
 
 
+def close_callback_popup():
+    global page
+    page.evaluate(
+        """() => {
+        document.querySelectorAll('[role="dialog"], [aria-modal="true"], div').forEach(el => {
+            const txt = el.innerText || '';
+            if (/have questions about prep|request a call|our expert/i.test(txt) && txt.length < 600) {
+                const closeBtn = el.querySelector('button, [aria-label*="close" i], svg');
+                if (closeBtn) closeBtn.click();
+            }
+        });
+    }"""
+    )
+
+
 def trigger_pw_login():
     global page
-    # 1. Dismiss any blocking callback/promo modal if present
-    for close_sel in [
-        "[role='dialog'] [aria-label='Close']",
-        "[role='dialog'] button:has-text('Close')",
-        "[role='dialog'] button:has-text('Skip')",
-    ]:
-        try:
-            btn = page.locator(close_sel).first
-            if btn.count() > 0 and btn.is_visible():
-                btn.evaluate("el => el.click()")
-                page.wait_for_timeout(800)
-        except Exception:
-            pass
+    close_callback_popup()
 
-    # 2. If a visible mobile/OTP input is already open, we are ready
+    # If mobile/OTP input is already visible, nothing else needed
     if page.locator('input:not([type="hidden"]):visible').count() > 0:
         return True
 
-    # 3. Directly trigger Login/Register in the DOM (avoiding Get Started / Callback buttons)
+    # Click Login/Register if present
     for sel in [
         "button:has-text('Login/Register')",
         "a:has-text('Login/Register')",
@@ -174,20 +176,20 @@ def trigger_pw_login():
 def read_live_screen():
     global page
     page.wait_for_timeout(1500)
+    close_callback_popup()
 
     extracted = page.evaluate(
         """() => {
         document.querySelectorAll('[data-pw-idx]').forEach(el => el.removeAttribute('data-pw-idx'));
 
-        // If a modal/dialog is open (and isn't a callback popup), scope controls to it
         const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"]'))
-            .filter(d => d.offsetWidth > 0 && d.offsetHeight > 0);
+            .filter(d => d.offsetWidth > 0 && d.offsetHeight > 0 && !/have questions about prep|request a call/i.test(d.innerText || ''));
         const root = dialogs.length > 0 ? dialogs[dialogs.length - 1] : document;
 
         let idx = 1;
         let controls = [];
 
-        const isNoise = (txt) => /call\s*back|counsellor|7406346660|whatsapp|download app/i.test(txt);
+        const isNoise = (txt) => /call\s*back|counsellor|7406346660|whatsapp|download app|have questions about prep|our expert|get started/i.test(txt);
 
         const isActuallyClickable = (el) => {
             const rect = el.getBoundingClientRect();
@@ -258,7 +260,6 @@ def handle_sms():
         or ""
     ).strip()
 
-    # Handle both plain SMS ("#PW start") and RCS notification text ("Sender: #PW start")
     match = re.search(r"#pw\b(.*)$", raw_msg, flags=re.IGNORECASE | re.DOTALL)
     if match:
         cmd = match.group(1).strip().splitlines()[0].strip() if match.group(1).strip() else ""
@@ -288,11 +289,12 @@ def handle_sms():
         init_browser()
 
         if low in ("", "start", "home"):
-            page.goto("https://pw.live", wait_until="domcontentloaded", timeout=45000)
+            page.goto("https://pw.live/study", wait_until="domcontentloaded", timeout=45000)
             try:
-                page.wait_for_selector("input, button, a", timeout=12000)
+                page.wait_for_selector("input:not([type='hidden']), button, a", timeout=15000)
             except Exception:
                 pass
+            page.wait_for_timeout(2000)
             trigger_pw_login()
             return sms_reply(read_live_screen())
 
@@ -322,7 +324,7 @@ def handle_sms():
                 else:
                     inputs.first.fill(raw_type)
             page.keyboard.press("Enter")
-            page.wait_for_timeout(2000)
+            page.wait_for_timeout(2500)
             return sms_reply(read_live_screen())
 
         elif cmd.isdigit():
@@ -334,7 +336,7 @@ def handle_sms():
                 target.click(timeout=5000)
             except Exception:
                 target.evaluate("el => el.click()")
-            page.wait_for_timeout(2000)
+            page.wait_for_timeout(2500)
             return sms_reply(read_live_screen())
 
     except Exception as e:
