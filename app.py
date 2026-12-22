@@ -132,28 +132,29 @@ def build_pages(full_text, chunk_size=260):
 
 def close_callback_popup():
     global page
-    page.evaluate(
-        """() => {
-        document.querySelectorAll('[role="dialog"], [aria-modal="true"], div').forEach(el => {
-            const txt = el.innerText || '';
-            if (/have questions about prep|request a call|our expert/i.test(txt) && txt.length < 600) {
-                const closeBtn = el.querySelector('button, [aria-label*="close" i], svg');
-                if (closeBtn) closeBtn.click();
-            }
-        });
-    }"""
-    )
+    try:
+        page.evaluate(
+            """() => {
+            document.querySelectorAll('[role="dialog"], [aria-modal="true"], div').forEach(el => {
+                const txt = el.innerText || '';
+                if (/have questions about prep|request a call|our expert/i.test(txt) && txt.length < 600) {
+                    const closeBtn = el.querySelector('button, [aria-label*="close" i], svg');
+                    if (closeBtn) closeBtn.click();
+                }
+            });
+        }"""
+        )
+    except Exception:
+        pass
 
 
 def trigger_pw_login():
     global page
     close_callback_popup()
 
-    # If mobile/OTP input is already visible, nothing else needed
     if page.locator('input:not([type="hidden"]):visible').count() > 0:
         return True
 
-    # Click Login/Register if present
     for sel in [
         "button:has-text('Login/Register')",
         "a:has-text('Login/Register')",
@@ -175,74 +176,82 @@ def trigger_pw_login():
 
 def read_live_screen():
     global page
-    page.wait_for_timeout(1500)
-    close_callback_popup()
+    for attempt in range(3):
+        try:
+            page.wait_for_load_state("domcontentloaded", timeout=10000)
+            page.wait_for_timeout(1500)
+            close_callback_popup()
 
-    extracted = page.evaluate(
-        """() => {
-        document.querySelectorAll('[data-pw-idx]').forEach(el => el.removeAttribute('data-pw-idx'));
+            extracted = page.evaluate(
+                """() => {
+                document.querySelectorAll('[data-pw-idx]').forEach(el => el.removeAttribute('data-pw-idx'));
 
-        const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"]'))
-            .filter(d => d.offsetWidth > 0 && d.offsetHeight > 0 && !/have questions about prep|request a call/i.test(d.innerText || ''));
-        const root = dialogs.length > 0 ? dialogs[dialogs.length - 1] : document;
+                const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"]'))
+                    .filter(d => d.offsetWidth > 0 && d.offsetHeight > 0 && !/have questions about prep|request a call/i.test(d.innerText || ''));
+                const root = dialogs.length > 0 ? dialogs[dialogs.length - 1] : document;
 
-        let idx = 1;
-        let controls = [];
+                let idx = 1;
+                let controls = [];
 
-        const isNoise = (txt) => /call\s*back|counsellor|7406346660|whatsapp|download app|have questions about prep|our expert|get started/i.test(txt);
+                const isNoise = (txt) => /call\s*back|counsellor|7406346660|whatsapp|download app|have questions about prep|our expert|get started/i.test(txt);
 
-        const isActuallyClickable = (el) => {
-            const rect = el.getBoundingClientRect();
-            const style = window.getComputedStyle(el);
-            if (rect.width <= 0 || rect.height <= 0) return false;
-            if (style.visibility === 'hidden' || style.display === 'none' || style.opacity === '0') return false;
-            if (rect.right <= 0 || rect.left >= window.innerWidth) return false;
-            return true;
-        };
+                const isActuallyClickable = (el) => {
+                    const rect = el.getBoundingClientRect();
+                    const style = window.getComputedStyle(el);
+                    if (rect.width <= 0 || rect.height <= 0) return false;
+                    if (style.visibility === 'hidden' || style.display === 'none' || style.opacity === '0') return false;
+                    if (rect.right <= 0 || rect.left >= window.innerWidth) return false;
+                    return true;
+                };
 
-        root.querySelectorAll('input:not([type="hidden"]), textarea').forEach(el => {
-            if (isActuallyClickable(el)) {
-                const ph = el.placeholder || el.name || 'text';
-                if (isNoise(ph)) return;
-                el.setAttribute('data-pw-idx', String(idx));
-                controls.push(`[${idx}] INPUT(${ph}) -> #PW type ${idx} <val>`);
-                idx++;
-            }
-        });
+                root.querySelectorAll('input:not([type="hidden"]), textarea').forEach(el => {
+                    if (isActuallyClickable(el)) {
+                        const ph = el.placeholder || el.name || 'text';
+                        if (isNoise(ph)) return;
+                        el.setAttribute('data-pw-idx', String(idx));
+                        controls.push(`[${idx}] INPUT(${ph}) -> #PW type ${idx} <val>`);
+                        idx++;
+                    }
+                });
 
-        const clickables = root.querySelectorAll('button, a, [role="button"], [role="radio"], label');
-        const seenLabels = new Set();
+                const clickables = root.querySelectorAll('button, a, [role="button"], [role="radio"], label');
+                const seenLabels = new Set();
 
-        clickables.forEach(el => {
-            if (!isActuallyClickable(el)) return;
-            let label = (el.innerText || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
-            if (!label || label.length < 1 || label.length > 80) return;
-            if (isNoise(label)) return;
-            if (seenLabels.has(label)) return;
-            seenLabels.add(label);
+                clickables.forEach(el => {
+                    if (!isActuallyClickable(el)) return;
+                    let label = (el.innerText || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+                    if (!label || label.length < 1 || label.length > 80) return;
+                    if (isNoise(label)) return;
+                    if (seenLabels.has(label)) return;
+                    seenLabels.add(label);
 
-            el.setAttribute('data-pw-idx', String(idx));
-            controls.push(`[${idx}] ${label}`);
-            idx++;
-        });
+                    el.setAttribute('data-pw-idx', String(idx));
+                    controls.push(`[${idx}] ${label}`);
+                    idx++;
+                });
 
-        let bodyLines = (root.innerText || '')
-            .split('\\n')
-            .map(l => l.trim())
-            .filter(l => l.length > 2 && !seenLabels.has(l) && !isNoise(l));
+                let bodyLines = (root.innerText || '')
+                    .split('\\n')
+                    .map(l => l.trim())
+                    .filter(l => l.length > 2 && !seenLabels.has(l) && !isNoise(l));
 
-        let menuText = controls.slice(0, 15).join('\\n');
-        let mainText = bodyLines.slice(0, 8).join('\\n');
+                let menuText = controls.slice(0, 15).join('\\n');
+                let mainText = bodyLines.slice(0, 8).join('\\n');
 
-        let parts = [];
-        if (menuText) parts.push(menuText);
-        if (mainText) parts.push(mainText);
-        parts.push('Reply #PW <num>');
+                let parts = [];
+                if (menuText) parts.push(menuText);
+                if (mainText) parts.push(mainText);
+                parts.push('Reply #PW <num>');
 
-        return parts.join('\\n\\n');
-    }"""
-    )
-    return build_pages(extracted)
+                return parts.join('\\n\\n');
+            }"""
+            )
+            return build_pages(extracted)
+        except Exception as e:
+            if "Execution context was destroyed" in str(e) and attempt < 2:
+                page.wait_for_timeout(2000)
+                continue
+            raise
 
 
 @app.route("/", methods=["GET"])
