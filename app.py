@@ -138,12 +138,11 @@ def trigger_pw_login():
         try:
             btn = page.locator(close_sel).first
             if btn.count() > 0 and btn.is_visible():
-                btn.click(timeout=1500, force=True)
+                btn.click(timeout=1500)
         except Exception:
             pass
 
-    # 2. On pw.live mobile (360x640), 'Get Started' is visible on the hero section,
-    # while 'Login/Register' is inside the header/hamburger drawer.
+    # 2. Try clicking visible login/get-started buttons and check if an input box opens
     direct_selectors = [
         "button:has-text('Login/Register')",
         "a:has-text('Login/Register')",
@@ -156,9 +155,10 @@ def trigger_pw_login():
         try:
             loc = page.locator(sel).first
             if loc.count() > 0 and loc.is_visible():
-                loc.click(timeout=5000, force=True)
+                loc.click(timeout=5000)
                 page.wait_for_timeout(2000)
-                return True
+                if page.locator('input:not([type="hidden"]):visible').count() > 0:
+                    return True
         except Exception:
             continue
 
@@ -166,11 +166,11 @@ def trigger_pw_login():
     try:
         menu_btn = page.locator("header button, nav button").first
         if menu_btn.count() > 0 and menu_btn.is_visible():
-            menu_btn.click(timeout=3000, force=True)
+            menu_btn.click(timeout=3000)
             page.wait_for_timeout(1000)
             login_drawer = page.locator("text=/Login\\/Register|Login/i").first
             if login_drawer.count() > 0:
-                login_drawer.click(timeout=4000, force=True)
+                login_drawer.click(timeout=4000)
                 page.wait_for_timeout(2000)
                 return True
     except Exception:
@@ -187,27 +187,38 @@ def read_live_screen():
         """() => {
         document.querySelectorAll('[data-pw-idx]').forEach(el => el.removeAttribute('data-pw-idx'));
 
+        // If a modal/dialog is open, scope controls strictly to that modal
+        const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"]'))
+            .filter(d => d.offsetWidth > 0 && d.offsetHeight > 0);
+        const root = dialogs.length > 0 ? dialogs[dialogs.length - 1] : document;
+
         let idx = 1;
         let controls = [];
 
-        const isVisible = (el) => {
+        const isActuallyClickable = (el) => {
             const rect = el.getBoundingClientRect();
             const style = window.getComputedStyle(el);
-            return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+            if (rect.width <= 0 || rect.height <= 0) return false;
+            if (style.visibility === 'hidden' || style.display === 'none' || style.opacity === '0') return false;
+            // Ignore elements hidden off-screen in closed mobile drawers
+            if (rect.right <= 0 || rect.left >= window.innerWidth) return false;
+            return true;
         };
 
-        document.querySelectorAll('input:not([type="hidden"]), textarea').forEach(el => {
-            if (isVisible(el)) {
+        root.querySelectorAll('input:not([type="hidden"]), textarea').forEach(el => {
+            if (isActuallyClickable(el)) {
                 const ph = el.placeholder || el.name || 'text';
-                controls.push(`[INPUT: ${ph}]\\n-> #PW type <text>`);
+                el.setAttribute('data-pw-idx', String(idx));
+                controls.push(`[${idx}] INPUT(${ph}) -> #PW type ${idx} <val>`);
+                idx++;
             }
         });
 
-        const clickables = document.querySelectorAll('button, a, [role="button"], [role="radio"], label');
+        const clickables = root.querySelectorAll('button, a, [role="button"], [role="radio"], label');
         const seenLabels = new Set();
 
         clickables.forEach(el => {
-            if (!isVisible(el)) return;
+            if (!isActuallyClickable(el)) return;
             let label = (el.innerText || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
             if (!label || label.length < 1 || label.length > 80) return;
             if (seenLabels.has(label)) return;
@@ -218,13 +229,13 @@ def read_live_screen():
             idx++;
         });
 
-        let bodyLines = (document.body.innerText || '')
+        let bodyLines = (root.innerText || '')
             .split('\\n')
             .map(l => l.trim())
             .filter(l => l.length > 2 && !seenLabels.has(l));
 
-        let menuText = controls.slice(0, 20).join('\\n');
-        let mainText = bodyLines.slice(0, 10).join('\\n');
+        let menuText = controls.slice(0, 15).join('\\n');
+        let mainText = bodyLines.slice(0, 8).join('\\n');
 
         let parts = [];
         if (menuText) parts.push(menuText);
@@ -295,24 +306,37 @@ def handle_sms():
             return sms_reply(read_live_screen())
 
         elif low.startswith("type "):
-            text_to_type = cmd[5:].strip()
-            inputs = page.locator('input:not([type="hidden"]):visible, textarea:visible')
-            count = inputs.count()
-            if count == 0:
-                return sms_reply("No input box on this screen. Send #PW screen")
-            if count >= 4 and len(text_to_type) == count:
-                for i in range(count):
-                    inputs.nth(i).fill(text_to_type[i])
+            raw_type = cmd[5:].strip()
+            parts = raw_type.split(" ", 1)
+            if len(parts) == 2 and parts[0].isdigit():
+                target_input = page.locator(f'[data-pw-idx="{parts[0]}"]')
+                if target_input.count() == 0:
+                    return sms_reply(f"Input [{parts[0]}] not found. Send #PW screen")
+                target_input.first.fill(parts[1].strip())
             else:
-                inputs.first.fill(text_to_type)
+                inputs = page.locator('input:not([type="hidden"]):visible, textarea:visible')
+                count = inputs.count()
+                if count == 0:
+                    return sms_reply("No input box on this screen. Send #PW screen")
+                if count >= 4 and len(raw_type) == count:
+                    for i in range(count):
+                        inputs.nth(i).fill(raw_type[i])
+                else:
+                    inputs.first.fill(raw_type)
             page.keyboard.press("Enter")
             return sms_reply(read_live_screen())
 
         elif cmd.isdigit():
-            target = page.locator(f'[data-pw-idx="{cmd}"]')
+            target = page.locator(f'[data-pw-idx="{cmd}"]').first
             if target.count() == 0:
                 return sms_reply(f"Option [{cmd}] not found. Send #PW screen")
-            target.first.click(timeout=10000, force=True)
+            try:
+                target.scroll_into_view_if_needed(timeout=3000)
+                target.click(timeout=5000)
+            except Exception:
+                # Fallback: trigger native DOM click if an overlay intercepts pointer events
+                target.evaluate("el => el.click()")
+            page.wait_for_timeout(2000)
             return sms_reply(read_live_screen())
 
     except Exception as e:
