@@ -259,6 +259,18 @@ def health():
     return sms_reply("PW SMS Server is running!")
 
 
+@app.route("/view", methods=["GET"])
+def view_screen():
+    global page
+    if page is None or page.is_closed():
+        return sms_reply("Browser not started yet. Send '#PW start' first!")
+    try:
+        img_bytes = page.screenshot(type="jpeg", quality=60)
+        return Response(img_bytes, status=200, mimetype="image/jpeg")
+    except Exception as e:
+        return sms_reply(f"Screenshot error: {str(e)}")
+
+
 @app.route("/sms", methods=["POST", "GET"])
 def handle_sms():
     global page, current_page_idx, screen_pages
@@ -298,7 +310,7 @@ def handle_sms():
         init_browser()
 
         if low in ("", "start", "home"):
-            page.goto("https://pw.live/study", wait_until="domcontentloaded", timeout=45000)
+            page.goto("https://www.pw.live/study", wait_until="domcontentloaded", timeout=45000)
             try:
                 page.wait_for_selector("input:not([type='hidden']), button, a", timeout=15000)
             except Exception:
