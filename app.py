@@ -291,11 +291,15 @@ def handle_sms():
             )
 
         init_browser()
-
+        
         if low in ("", "start", "home"):
-            page.goto("https://pw.live/study", wait_until="domcontentloaded", timeout=30000)
-            page.wait_for_timeout(2500)
+            page.goto("https://pw.live/study", wait_until="networkidle", timeout=45000)
+            try:
+                page.wait_for_selector("input, button", timeout=10000)
+            except Exception:
+                pass
             return sms_reply(read_live_screen())
+
 
 
         elif low == "back":
